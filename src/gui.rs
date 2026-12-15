@@ -140,6 +140,7 @@ pub async fn start_server_idle(port: u16) -> std::io::Result<()> {
         rule_stats: Vec::new(),
         incomplete: false,
         stopped_phase: None,
+        check_coverage: Vec::new(),
     };
     start_server_inner(stub, port, None).await
 }
@@ -169,6 +170,7 @@ pub async fn start_server_proxy(
         rule_stats: Vec::new(),
         incomplete: false,
         stopped_phase: None,
+        check_coverage: Vec::new(),
     };
     start_server_inner(stub, port, Some(proxy_events)).await
 }
