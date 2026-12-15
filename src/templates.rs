@@ -326,8 +326,28 @@ pub async fn run_templates(
     templates: &[Template],
     concurrency: usize,
 ) -> Vec<Finding> {
+    run_templates_with_coverage(client, target, templates, concurrency).await.0
+}
+
+/// Like `run_templates`, but also returns per-check coverage — one
+/// [`crate::scanner::CheckCoverage`] row per template that actually ran
+/// against the target, with the per-check outcome:
+///   * `ran_found`  — the template executed and raised ≥1 finding.
+///   * `ran_clean`  — the template executed, reached the target, matched nothing.
+///   * `errored`    — every request errored before reaching the target (so we
+///                    have NO proof the check assessed it; never ran_clean).
+///
+/// The Cybrium platform folds these into its ScanCoverage spine so remediation
+/// closure can stand on positive proof that a specific check re-ran clean,
+/// rather than inferring a fix from the absence of a new finding.
+pub async fn run_templates_with_coverage(
+    client: &Client,
+    target: &str,
+    templates: &[Template],
+    concurrency: usize,
+) -> (Vec<Finding>, Vec<crate::scanner::CheckCoverage>) {
     if templates.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     // v0.8.6 — Build a TemplateRegistry once so workflow templates
@@ -341,22 +361,48 @@ pub async fn run_templates(
     // for `tokio::spawn`, which broke the GUI's POST /api/scan path.
     // Registry is an Arc-cheap clone, Template clone is small.
     let registry_owned = registry.clone();
-    let findings: Vec<Finding> = stream::iter(templates.iter().cloned())
+    let runs: Vec<(String, TemplateRun)> = stream::iter(templates.iter().cloned())
         .map(|tpl| {
             let client = client.clone();
             let target = target.to_string();
             let registry = registry_owned.clone();
             async move {
+                // display_id() strips any legacy converter prefix so the
+                // check_id never leaks the upstream tool name.
+                let check_id = tpl.display_id().to_string();
                 let mut visited = std::collections::HashSet::new();
-                execute_template(&client, &target, &tpl, &registry, &mut visited, 0).await
+                let run = execute_template(&client, &target, &tpl, &registry, &mut visited, 0).await;
+                (check_id, run)
             }
         })
         .buffer_unordered(concurrency)
-        .flat_map(|v| stream::iter(v))
         .collect()
         .await;
 
-    findings
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut coverage: Vec<crate::scanner::CheckCoverage> = Vec::new();
+    for (check_id, run) in runs {
+        let n = run.findings.len();
+        // A finding means the check demonstrably fired → ran_found, whatever
+        // the transport flag says. With zero findings the `responded` flag is
+        // what separates an honest ran_clean (reached the target, matched
+        // nothing) from an errored check that never assessed it — we never
+        // record ran_clean off the absence of a finding alone.
+        let outcome = if n > 0 {
+            "ran_found"
+        } else if run.responded {
+            "ran_clean"
+        } else {
+            "errored"
+        };
+        coverage.push(crate::scanner::CheckCoverage {
+            check_id,
+            outcome: outcome.to_string(),
+            findings: n,
+        });
+        findings.extend(run.findings);
+    }
+    (findings, coverage)
 }
 
 /// v0.8.6 — Index of loaded templates so workflow steps can resolve
@@ -428,6 +474,17 @@ impl<'a> TemplateRegistry<'a> {
 /// Hard depth cap on workflow recursion. Matches upstream nuclei.
 const MAX_WORKFLOW_DEPTH: usize = 5;
 
+/// Outcome of running one template: the findings it raised plus whether it
+/// actually reached the target. `responded` is true when at least one HTTP
+/// request got a response, or a DNS / TCP / headless runner executed against
+/// the target. When `responded` is false (every request errored, or the
+/// template was skipped via the cycle / depth cap) coverage must NOT record
+/// `ran_clean` — we have no proof the check assessed the target.
+pub(crate) struct TemplateRun {
+    pub findings: Vec<Finding>,
+    pub responded: bool,
+}
+
 async fn execute_template(
     client: &Client,
     target: &str,
@@ -435,8 +492,9 @@ async fn execute_template(
     registry: &TemplateRegistry<'_>,
     visited: &mut std::collections::HashSet<String>,
     depth: usize,
-) -> Vec<Finding> {
+) -> TemplateRun {
     let mut findings = Vec::new();
+    let mut responded = false;
     let mut variables: HashMap<String, String> = tpl.variables.clone();
     variables.insert("BaseURL".to_string(), target.to_string());
 
@@ -468,16 +526,18 @@ async fn execute_template(
     // loop with zero requests.
     if !tpl.dns.is_empty() {
         findings.extend(crate::protocol_runners::run_dns(target, tpl).await);
+        responded = true;
     }
     if !tpl.tcp.is_empty() {
         findings.extend(crate::protocol_runners::run_tcp(target, tpl).await);
+        responded = true;
     }
     let is_headless = tpl.info.tags.iter().any(|t| t == "headless");
     if is_headless {
         findings.extend(crate::protocol_runners::run_headless(target, tpl).await);
         // Headless templates carry their HTTP `requests:` block but
         // it's been routed through Chrome — don't double-execute.
-        return findings;
+        return TemplateRun { findings, responded: true };
     }
     if !tpl.requests.is_empty() && (!tpl.dns.is_empty() || !tpl.tcp.is_empty()) && tpl.workflows.is_empty() {
         // Mixed templates (DNS + HTTP, TCP + HTTP) still continue to
@@ -496,13 +556,13 @@ async fn execute_template(
     // upstream nuclei.
     if !tpl.workflows.is_empty() {
         if depth >= MAX_WORKFLOW_DEPTH {
-            return findings; // hard cap; silently truncate
+            return TemplateRun { findings, responded }; // hard cap; silently truncate
         }
         // Mark this template visited for the duration of the
         // workflow chain. We pop on the way out so siblings can
         // legitimately reference us.
         if !visited.insert(tpl.id.clone()) {
-            return findings; // already in chain — cycle
+            return TemplateRun { findings, responded }; // already in chain — cycle
         }
 
         for wf in &tpl.workflows {
@@ -549,7 +609,8 @@ async fn execute_template(
                 let nested = Box::pin(execute_template(
                     client, target, parent, registry, visited, depth + 1,
                 )).await;
-                parent_findings.extend(nested);
+                responded |= nested.responded;
+                parent_findings.extend(nested.findings);
             }
 
             // Evaluate workflow matchers against parent findings.
@@ -590,13 +651,14 @@ async fn execute_template(
                         let nested = Box::pin(execute_template(
                             client, target, sp, registry, visited, depth + 1,
                         )).await;
-                        findings.extend(nested);
+                        responded |= nested.responded;
+                        findings.extend(nested.findings);
                     }
                 }
             }
         }
         visited.remove(&tpl.id);
-        return findings;
+        return TemplateRun { findings, responded };
     }
 
     // Execute HTTP request steps in sequence (multi-step)
@@ -638,7 +700,7 @@ async fn execute_template(
             }
 
             let resp = match req.send().await {
-                Ok(r) => r,
+                Ok(r) => { responded = true; r }
                 Err(_) => continue,
             };
 
@@ -722,7 +784,7 @@ async fn execute_template(
         }
     }
 
-    findings
+    TemplateRun { findings, responded }
 }
 
 // ── Variable resolution ──────────────────────────────────────────────────────
@@ -1932,7 +1994,7 @@ mod workflow_exec_tests {
         let mut visited = std::collections::HashSet::new();
         let findings = execute_template(
             &client, "https://example.com", &wf_tpl, &reg, &mut visited, 0,
-        ).await;
+        ).await.findings;
         assert_eq!(findings.len(), 1);
         assert!(findings[0].id.contains("WORKFLOW-UNRESOLVED"));
         assert_eq!(findings[0].severity, Severity::Info);
@@ -1988,5 +2050,64 @@ mod workflow_exec_tests {
             execute_template(&client, "https://x", &templates[0], &reg, &mut visited, 0),
         ).await;
         assert!(result.is_ok(), "depth cap failed — recursion exceeded 5 levels without bound");
+    }
+
+    // ── Per-check coverage emission ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn coverage_empty_templates_is_empty() {
+        let client = reqwest::Client::new();
+        let (findings, coverage) =
+            run_templates_with_coverage(&client, "https://example.com", &[], 4).await;
+        assert!(findings.is_empty());
+        assert!(coverage.is_empty());
+    }
+
+    #[tokio::test]
+    async fn coverage_records_ran_found_when_template_fires() {
+        // An unresolved-workflow template raises exactly one Info finding
+        // without touching the network, so the check demonstrably fired →
+        // ran_found, keyed by the template's display id.
+        let wf_tpl = workflow_template("wf-cov", "nonexistent", false);
+        let templates = vec![wf_tpl];
+        let client = reqwest::Client::new();
+        let (findings, coverage) =
+            run_templates_with_coverage(&client, "https://example.com", &templates, 4).await;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(coverage.len(), 1);
+        assert_eq!(coverage[0].check_id, "wf-cov");
+        assert_eq!(coverage[0].outcome, "ran_found");
+        assert_eq!(coverage[0].findings, 1);
+    }
+
+    #[tokio::test]
+    async fn coverage_records_errored_when_target_unreachable() {
+        // A template whose single request cannot reach the target must NOT be
+        // recorded ran_clean — we have no proof the check assessed anything.
+        // 127.0.0.1:9 (discard) refuses immediately, so this stays offline-safe.
+        let req: RequestStep = serde_json::from_str(r#"{"path":["/"]}"#).unwrap();
+        let tpl = Template {
+            id: "http-cov".into(),
+            info: tinfo("Probe", "info", vec!["misc"]),
+            variables: HashMap::new(),
+            requests: vec![req],
+            dns: vec![],
+            tcp: vec![],
+            workflows: vec![],
+        };
+        let templates = vec![tpl];
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let (findings, coverage) =
+            run_templates_with_coverage(&client, "http://127.0.0.1:9", &templates, 4).await;
+        assert!(findings.is_empty());
+        assert_eq!(coverage.len(), 1);
+        assert_eq!(coverage[0].check_id, "http-cov");
+        assert_eq!(
+            coverage[0].outcome, "errored",
+            "an unreachable check must never be recorded ran_clean",
+        );
     }
 }

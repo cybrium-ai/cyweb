@@ -146,6 +146,31 @@ pub struct ScanResult {
     /// when the deadline expired. None on a complete scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_phase: Option<String>,
+    /// Per-check scan coverage — one row per individual check (template or
+    /// active-scan rule) that ACTUALLY executed against this target, with the
+    /// per-check outcome. This is the auditable "what ran" record the Cybrium
+    /// platform folds into its ScanCoverage spine so remediation closure can
+    /// prove a specific check re-ran and found nothing, rather than inferring
+    /// a fix from the absence of a new finding. A check only appears here when
+    /// it genuinely ran (`ran_clean`/`ran_found`) or was explicitly skipped
+    /// (`skipped`) or errored before reaching the target (`errored`) — never
+    /// inferred from absence. Empty on binaries predating this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_coverage: Vec<CheckCoverage>,
+}
+
+/// One per-check coverage row. `check_id` is the stable check identifier
+/// (template id or active-scan rule id); the platform matches it against a
+/// finding's `rule_id` to prove the finding's own check re-ran.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CheckCoverage {
+    pub check_id: String,
+    /// "ran_clean" — the check executed and matched nothing.
+    /// "ran_found" — the check executed and fired at least one finding.
+    /// "skipped"   — the check was deliberately not run.
+    /// "errored"   — the check could not reach the target (no proof of coverage).
+    pub outcome: String,
+    pub findings: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -412,6 +437,11 @@ pub async fn run_scan_with_sink(
     // Normalize target URL
     let target = normalize_url(&config.target);
     let mut all_findings: Vec<Finding> = Vec::new();
+    // Per-check coverage — one row per individual check that actually ran
+    // (template or active-scan rule). Populated by the template phase and
+    // the active-scan rollup below; emitted as `check_coverage` for the
+    // platform's remediation-closure spine.
+    let mut check_coverage: Vec<CheckCoverage> = Vec::new();
     // v0.8 Phase J — capture phase-summary lines for the GUI Output
     // tab. Each phase pushes one entry summarising what it found.
     let mut log_lines: Vec<LogLine> = Vec::new();
@@ -951,12 +981,13 @@ pub async fn run_scan_with_sink(
             // Drop "({} templates)" from banner — count exposes our
             // template-store size which fingerprints the scanner.
             eprintln!("{}", "Phase 13: Template engine...".cyan());
-            let tpl_findings = crate::templates::run_templates(
+            let (tpl_findings, tpl_coverage) = crate::templates::run_templates_with_coverage(
                 &client, &target, &tpls, config.threads,
             ).await;
             eprintln!("  {} findings", tpl_findings.len());
             stream_to_sink(&mut sink, &tpl_findings);
             all_findings.extend(tpl_findings);
+            check_coverage.extend(tpl_coverage);
         }
     }
 
@@ -1099,6 +1130,46 @@ pub async fn run_scan_with_sink(
         });
     }
 
+    // Fold the active-scan rule rollup into per-check coverage. Each rule
+    // that emitted traffic (requests > 0) demonstrably ran: ran_found when it
+    // fired a finding, ran_clean when it probed and matched nothing. A rule
+    // with no requests sent is skipped. `status == "error"` maps to errored.
+    for rs in &rule_stats {
+        let outcome = if rs.status == "error" {
+            "errored"
+        } else if rs.status == "skipped" || rs.requests == 0 {
+            "skipped"
+        } else if rs.findings > 0 {
+            "ran_found"
+        } else {
+            "ran_clean"
+        };
+        check_coverage.push(CheckCoverage {
+            check_id: rs.rule_id.clone(),
+            outcome: outcome.to_string(),
+            findings: rs.findings,
+        });
+    }
+    // De-duplicate on (check_id, outcome) so a repeated rule/template id does
+    // not inflate the coverage list; keep the higher-signal outcome when a
+    // check id appears with conflicting outcomes (ran_found > ran_clean >
+    // skipped/errored), so a check that fired anywhere is never masked clean.
+    {
+        use std::collections::HashMap;
+        fn rank(o: &str) -> u8 {
+            match o { "ran_found" => 3, "ran_clean" => 2, "skipped" => 1, _ => 0 }
+        }
+        let mut best: HashMap<String, CheckCoverage> = HashMap::new();
+        for cc in check_coverage.drain(..) {
+            match best.get(&cc.check_id) {
+                Some(existing) if rank(&existing.outcome) >= rank(&cc.outcome) => {}
+                _ => { best.insert(cc.check_id.clone(), cc); }
+            }
+        }
+        check_coverage = best.into_values().collect();
+        check_coverage.sort_by(|a, b| a.check_id.cmp(&b.check_id));
+    }
+
     let result = ScanResult {
         target,
         started_at,
@@ -1114,6 +1185,7 @@ pub async fn run_scan_with_sink(
         rule_stats,
         incomplete: deadline_state.is_expired(),
         stopped_phase: deadline_state.stopped_phase(),
+        check_coverage,
     };
     (result, sink)
 }
