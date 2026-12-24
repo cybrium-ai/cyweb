@@ -646,5 +646,11 @@ fn scan_config_from_request(req: &ScanRequest, target: &str) -> ScanConfig {
         max_duration_secs: None,
         templates_include: Vec::new(),
         skip_templates: false,
+        // Account provisioning + IDOR are CLI-only for now — the GUI
+        // scan form doesn't expose them.
+        auto_register: false,
+        register_accounts: 2,
+        register_url: None,
+        idor_probe: false,
     }
 }

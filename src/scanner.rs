@@ -98,6 +98,19 @@ pub struct ScanConfig {
     /// excluding the `templates` phase from --tuning, but easier for
     /// CI-style fast scans.
     pub skip_templates: bool,
+    /// Self-service provisioning — register throwaway account(s) and
+    /// drive the authenticated crawl + fuzz under a scanner-minted
+    /// session. Ignored when operator credentials / cookies are already
+    /// supplied, or when no signup surface is found (falls back to an
+    /// unauthenticated scan).
+    pub auto_register: bool,
+    /// Number of throwaway accounts to register (>=2 enables IDOR).
+    pub register_accounts: usize,
+    /// Explicit registration endpoint, overriding auto-detection.
+    pub register_url: Option<String>,
+    /// Cross-account IDOR / BOLA probe. Requires >=2 provisioned
+    /// authenticated accounts.
+    pub idor_probe: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -297,11 +310,68 @@ pub async fn run_scan(config: ScanConfig) -> ScanResult {
 /// callers attach extra fields to the summary before flushing without
 /// needing to reopen the underlying file.
 pub async fn run_scan_with_sink(
-    config: ScanConfig,
+    mut config: ScanConfig,
     mut sink: Option<crate::report::JsonlSink>,
 ) -> (ScanResult, Option<crate::report::JsonlSink>) {
     let start = Instant::now();
     let started_at = chrono::Utc::now().to_rfc3339();
+
+    // ── Account auto-provisioning ────────────────────────────────────
+    // Runs before the scan client is built so a scanner-minted session
+    // cookie / token can drive the authenticated crawl + fuzz phases
+    // through the existing auth plumbing (we inject into
+    // config.auth_cookie / auth_bearer below). Only fires when enabled
+    // AND the operator supplied no credentials of their own — we never
+    // override an operator session. Falls back silently to an
+    // unauthenticated scan when no signup surface exists.
+    let mut provisioned_accounts: Vec<crate::account_provision::ProvisionedAccount> = Vec::new();
+    let mut provision_findings: Vec<Finding> = Vec::new();
+    if config.auto_register
+        && config.auth_cookie.is_none()
+        && config.auth_bearer.is_none()
+        && config.auth_basic.is_none()
+        && config.login_user.is_none()
+    {
+        eprintln!("{}", "Phase 0: Account provisioning (self-service signup)...".cyan());
+        let prov_target = normalize_url(&config.target);
+        let prov_client = Client::builder()
+            .timeout(Duration::from_secs(config.timeout_secs))
+            .user_agent(&config.user_agent)
+            .cookie_store(true)
+            .danger_accept_invalid_certs(true)
+            .build();
+        match prov_client {
+            Ok(c) => {
+                let outcome = crate::account_provision::auto_provision(
+                    &c,
+                    &prov_target,
+                    config.register_accounts,
+                    config.register_url.as_deref(),
+                    &[],
+                )
+                .await;
+                let authed = outcome.accounts.iter().filter(|a| a.authenticated).count();
+                eprintln!(
+                    "  {} account(s) provisioned ({} with a usable session)",
+                    outcome.accounts.len(),
+                    authed,
+                );
+                // Drive authenticated scanning with the first usable account.
+                if let Some(first) = outcome.accounts.iter().find(|a| a.authenticated) {
+                    if !first.cookies.is_empty() {
+                        config.auth_cookie = Some(first.cookies.clone());
+                    } else if let Some(tok) = &first.bearer {
+                        config.auth_bearer = Some(tok.clone());
+                    }
+                }
+                provision_findings = outcome.findings;
+                provisioned_accounts = outcome.accounts;
+            }
+            Err(e) => {
+                eprintln!("  {} provisioning client build failed: {e}", "warn:".yellow());
+            }
+        }
+    }
 
     // Build HTTP client with auth + proxy
     let mut builder = Client::builder()
@@ -437,6 +507,12 @@ pub async fn run_scan_with_sink(
     // Normalize target URL
     let target = normalize_url(&config.target);
     let mut all_findings: Vec<Finding> = Vec::new();
+    // Fold in any findings from the account-provisioning phase (open
+    // registration, session-without-verification) discovered above.
+    if !provision_findings.is_empty() {
+        stream_to_sink(&mut sink, &provision_findings);
+        all_findings.extend(std::mem::take(&mut provision_findings));
+    }
     // Per-check coverage — one row per individual check that actually ran
     // (template or active-scan rule). Populated by the template phase and
     // the active-scan rollup below; emitted as `check_coverage` for the
@@ -849,6 +925,39 @@ pub async fn run_scan_with_sink(
         requests_made += mixed_findings.len().max(1);
         stream_to_sink(&mut sink, &mixed_findings);
         all_findings.extend(mixed_findings);
+    }
+
+    // Phase 8.8: Cross-account IDOR / BOLA probe. Runs when
+    // --idor-probe is set and at least two throwaway accounts were
+    // provisioned above. As account A it harvests resource references
+    // from the authenticated surface (plus id-bearing crawled URLs);
+    // as account B it re-requests them (GET only) and flags any case
+    // where B gets A's data. Explicit opt-in flag, so gated on the flag
+    // itself + the deadline (not the tuning phase set).
+    if config.idor_probe
+        && provisioned_accounts.iter().filter(|a| a.authenticated).count() >= 2
+        && deadline_state.check("idor")
+    {
+        eprintln!("{}", "Phase 8.8: Cross-account IDOR probe...".cyan());
+        let idor_findings = crate::account_provision::idor_probe(
+            config.timeout_secs,
+            config.rate_limit,
+            &provisioned_accounts,
+            &target,
+            &crawled_urls,
+            25,
+        )
+        .await;
+        eprintln!("  {} access-control findings", idor_findings.len());
+        log(&mut log_lines, "phase",
+            format!("Phase 8.8 (IDOR): {} findings", idor_findings.len()));
+        stream_to_sink(&mut sink, &idor_findings);
+        all_findings.extend(idor_findings);
+    } else if config.idor_probe {
+        eprintln!(
+            "  {} IDOR probe skipped — needs >=2 provisioned accounts with a session",
+            "note:".dimmed(),
+        );
     }
 
     // Phase 9: CVE matching

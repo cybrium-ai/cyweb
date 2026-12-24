@@ -41,6 +41,7 @@ mod auth_script;
 // race needs concurrent-burst orchestration; websocket needs a WS client.
 mod race;
 mod websocket;
+mod account_provision;
 
 use clap::{Parser, Subcommand};
 use colored::Colorize;
@@ -305,6 +306,35 @@ enum Commands {
         /// from `--tuning`.
         #[arg(long)]
         skip_templates: bool,
+
+        /// Self-service provisioning — register throwaway account(s)
+        /// and drive the authenticated crawl + fuzz under a session the
+        /// scanner mints itself. Lets cyweb reach the logged-in surface
+        /// without the operator handing over a test login. Detects the
+        /// signup form (or falls back to unauthenticated scanning when
+        /// none is found). Ignored when operator credentials / cookies
+        /// are already supplied.
+        #[arg(long)]
+        auto_register: bool,
+
+        /// Number of throwaway accounts to register when
+        /// `--auto-register` is set. Two or more are required for the
+        /// cross-account IDOR probe. Default: 2.
+        #[arg(long, default_value = "2")]
+        register_accounts: usize,
+
+        /// Explicit registration endpoint URL, overriding detection.
+        /// Accepts an HTML signup page or a JSON registration API.
+        #[arg(long)]
+        register_url: Option<String>,
+
+        /// Cross-account IDOR / BOLA probe. As one provisioned account,
+        /// collect resource references; as a second account, re-request
+        /// them (GET only) and flag any case where the second account
+        /// gets the first account's data back. Requires
+        /// `--auto-register` with at least two accounts.
+        #[arg(long)]
+        idor_probe: bool,
     },
     /// Update signature rules from GitHub
     UpdateRules,
@@ -467,6 +497,10 @@ async fn main() {
             max_duration,
             templates_include,
             skip_templates,
+            auto_register,
+            register_accounts,
+            register_url,
+            idor_probe,
         } => {
             print_banner();
 
@@ -524,6 +558,11 @@ async fn main() {
                     .map(|s| s.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect())
                     .unwrap_or_default(),
                 skip_templates,
+                // Self-service provisioning + cross-account IDOR.
+                auto_register,
+                register_accounts,
+                register_url,
+                idor_probe,
             };
 
             // v0.8.6 — Scripted authentication. Runs before form-login.
